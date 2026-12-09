@@ -18,12 +18,13 @@ import selectors
 from time import monotonic
 from asyncio import Future, get_running_loop, sleep
 from selectors import DefaultSelector
+from collections.abc import Callable
 
 from . import errors as e
 from .abc import RV, PQGen, PQGenConn, ReadyFunc, WaitFunc
 from ._enums import Ready as Ready
 from ._enums import Wait as Wait  # re-exported
-from .pq.abc import PGconn
+from .pq.abc import PGconn, PGresult
 from ._cmodule import _psycopg
 
 WAIT_R = Wait.R
@@ -647,6 +648,7 @@ if _psycopg:
     wait_c = _psycopg.wait_c
     _ready_c = _psycopg.ready_c
     wait_connect_c = _psycopg.wait_connect_c
+    flush_and_fetch_c = _psycopg.flush_and_fetch_c
 
 
 # Choose the best wait strategy for the platform, and the function checking a
@@ -701,3 +703,12 @@ if _psycopg and wait is wait_c:
     wait_connect = wait_connect_c
 else:
     wait_connect = wait_connect_gen
+
+# Generator to send a query and fetch its results for the sync connections, or
+# None to use `generators.execute()`. The C version doesn't need the GIL at
+# every step either, but it blocks waiting, so it can't be used in async code.
+flush_and_fetch: Callable[[PGconn], PQGen[list[PGresult]]] | None
+if _psycopg and wait is wait_c:
+    flush_and_fetch = flush_and_fetch_c
+else:
+    flush_and_fetch = None

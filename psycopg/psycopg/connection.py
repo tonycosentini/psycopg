@@ -79,6 +79,8 @@ class Connection(BaseConnection[Row]):
         self.lock = Lock()
         self.cursor_factory = Cursor
         self.server_cursor_factory = ServerCursor
+        if waiting.flush_and_fetch:
+            self._flush_and_fetch = waiting.flush_and_fetch
 
     @classmethod
     def connect(

@@ -14,7 +14,6 @@ from . import pq, sql
 from .abc import ConnectionType, Params, PQGen, Query
 from .rows import Row
 from ._compat import Interpolation, Template
-from .generators import execute
 from ._cursor_base import BaseCursor
 
 DEFAULT_ITERSIZE = 100
@@ -115,7 +114,7 @@ class ServerCursorMixin(BaseCursor[ConnectionType, Row]):
         yield from self._start_query(query)
         pgq = self._convert_query(query, params)
         self._execute_send(pgq, force_extended=True)
-        results = yield from execute(self._conn.pgconn)
+        results = yield from self._conn._flush_and_fetch(self._conn.pgconn)
         if results[-1].status != COMMAND_OK:
             self._raise_for_result(results[-1])
 
@@ -130,7 +129,7 @@ class ServerCursorMixin(BaseCursor[ConnectionType, Row]):
 
     def _describe_gen(self) -> PQGen[None]:
         self._pgconn.send_describe_portal(self._name.encode(self._encoding))
-        results = yield from execute(self._pgconn)
+        results = yield from self._conn._flush_and_fetch(self._pgconn)
         self._check_results(results)
         self._results = results
         self._select_current_result(0, format=self._format)

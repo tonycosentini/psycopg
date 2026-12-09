@@ -83,6 +83,9 @@ class AsyncConnection(BaseConnection[Row]):
         self.lock = ALock()
         self.cursor_factory = AsyncCursor
         self.server_cursor_factory = AsyncServerCursor
+        if False:  # ASYNC
+            if waiting.flush_and_fetch:
+                self._flush_and_fetch = waiting.flush_and_fetch
 
     @classmethod
     async def connect(

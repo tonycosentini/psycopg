@@ -127,6 +127,10 @@ class BaseConnection(Generic[Row]):
 
         self._pipeline: BasePipeline | None = None
 
+        # Generator to send a query and fetch its results.
+        self._flush_and_fetch: Callable[[PGconn], PQGen[list[PGresult]]]
+        self._flush_and_fetch = generators.execute
+
         # Time when the connection was created (currently only used by the pool)
         self._created_at: float
         # Time after which the connection should be closed
@@ -464,7 +468,7 @@ class BaseConnection(Generic[Row]):
         else:
             self.pgconn.send_query_params(command, None, result_format=result_format)
 
-        results: list[PGresult] = (yield from generators.execute(self.pgconn))
+        results: list[PGresult] = (yield from self._flush_and_fetch(self.pgconn))
         if len(results) != 1:
             raise e.InternalError(
                 f"received {len(results)} results from command {command.decode()!r}"
@@ -507,7 +511,7 @@ class BaseConnection(Generic[Row]):
 
         self.pgconn.send_close_prepared(name)
 
-        if not (results := (yield from generators.execute(self.pgconn))):
+        if not (results := (yield from self._flush_and_fetch(self.pgconn))):
             raise e.InternalError("no result from deallocate command")
 
         result = results[-1]

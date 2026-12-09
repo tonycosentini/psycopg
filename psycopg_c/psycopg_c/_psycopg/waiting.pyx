@@ -404,12 +404,7 @@ def wait_c(gen: PQGen[RV], int fileno, interval = 0.0, timeout = None) -> RV:
         elif ready == READY_W:
             pyready = PY_READY_W
         elif ready == CWAIT_SOCKET_ERROR:  # FD closed?
-            try:
-                fstat(fileno)
-            except Exception as ex:
-                raise e.OperationalError("connection socket closed") from ex
-            else:
-                raise e.OperationalError("connection socket closed")
+            _raise_socket_closed(fileno)
         else:
             raise AssertionError(f"unexpected ready value: {ready}")
 
@@ -421,6 +416,15 @@ def wait_c(gen: PQGen[RV], int fileno, interval = 0.0, timeout = None) -> RV:
         # already available is processed and a timeout of 0 polls once.
         if has_deadline and monotonic() >= deadline:
             raise e._WaitTimeout("wait timeout expired")
+
+
+cdef object _raise_socket_closed(int fileno):
+    try:
+        fstat(fileno)
+    except Exception as ex:
+        raise e.OperationalError("connection socket closed") from ex
+    else:
+        raise e.OperationalError("connection socket closed")
 
 
 def ready_c(int fileno, int wait):
@@ -580,3 +584,169 @@ def wait_connect_c(
         _raise_connect_failed(pgconn, encoding, poll_status)
 
     pgconn.nonblocking = 1
+
+
+cdef enum:
+    _FETCH_DONE = 0  # all the results are fetched
+    _FETCH_FULL  # the results buffer is full: empty it and call again
+    _FETCH_INTERRUPT  # check for signals and call again
+    _FETCH_FLUSH_ERROR  # PQflush() failed
+    _FETCH_CONSUME_ERROR  # PQconsumeInput() failed
+    _FETCH_SOCKET_ERROR  # the socket is in error (closed?)
+    _FETCH_WAIT_ERROR  # error waiting on the socket
+
+cdef enum:
+    _FETCH_MAX_RESULTS = 16
+
+
+cdef inline int _fetch_wait_failed(int ready, int *wait_rv) noexcept nogil:
+    if ready == 0 or ready == CWAIT_EINTR:
+        return _FETCH_INTERRUPT
+    elif ready == CWAIT_SOCKET_ERROR:
+        return _FETCH_SOCKET_ERROR
+    else:
+        wait_rv[0] = ready
+        return _FETCH_WAIT_ERROR
+
+
+cdef int _flush_and_fetch_loop(
+    libpq.PGconn *pgconn_ptr,
+    float interval,
+    bint *flushed,
+    libpq.PGresult **results,
+    int *nresults,
+    int *fileno,
+    int *wait_rv,
+    int *err,
+) noexcept nogil:
+    """
+    Flush the query sent to the server and fetch its results.
+
+    Don't require the GIL, so that it is not necessary to re-acquire it, and
+    to contend it with the other threads, at every step of the communication.
+
+    Append the results to `!results`, stopping at the same results where
+    `fetch_many()` stops, and return _FETCH_FULL if there is no more space.
+
+    Return _FETCH_INTERRUPT every `!interval` seconds waited, to allow to
+    check for signals. The function can be called again with the same
+    `!flushed` to continue. Before the first call `!flushed` must be false.
+    """
+    cdef int ready, flush_rv, status
+    cdef libpq.PGresult *pgres
+
+    while not flushed[0]:
+        flush_rv = libpq.PQflush(pgconn_ptr)
+        if flush_rv < 0:
+            return _FETCH_FLUSH_ERROR
+        elif flush_rv == 0:
+            flushed[0] = True
+            break
+
+        fileno[0] = libpq.PQsocket(pgconn_ptr)
+        ready = wait_c_nogil(fileno[0], SELECT_EV_READ | SELECT_EV_WRITE, interval, err)
+        if ready <= 0:
+            return _fetch_wait_failed(ready, wait_rv)
+        if ready & SELECT_EV_READ:
+            # This call may read notifies, which will be passed to Python later.
+            if libpq.PQconsumeInput(pgconn_ptr) != 1:
+                return _FETCH_CONSUME_ERROR
+
+    while nresults[0] < _FETCH_MAX_RESULTS:
+        if libpq.PQisBusy(pgconn_ptr):
+            fileno[0] = libpq.PQsocket(pgconn_ptr)
+            ready = wait_c_nogil(fileno[0], SELECT_EV_READ, interval, err)
+            if ready <= 0:
+                return _fetch_wait_failed(ready, wait_rv)
+            if libpq.PQconsumeInput(pgconn_ptr) != 1:
+                return _FETCH_CONSUME_ERROR
+            continue
+
+        pgres = libpq.PQgetResult(pgconn_ptr)
+        if pgres is NULL:
+            return _FETCH_DONE
+
+        results[nresults[0]] = pgres
+        nresults[0] += 1
+
+        status = libpq.PQresultStatus(pgres)
+        if (
+            status == libpq.PGRES_COPY_IN
+            or status == libpq.PGRES_COPY_OUT
+            or status == libpq.PGRES_COPY_BOTH
+            or status == libpq.PGRES_PIPELINE_SYNC
+        ):
+            return _FETCH_DONE
+
+    return _FETCH_FULL
+
+
+def flush_and_fetch_c(pq.PGconn pgconn, interval: float = 0.1) -> PQGen[list[PGresult]]:
+    """
+    Generator flushing a query and returning its results, like `execute()`.
+
+    Unlike `execute()`, wait for the socket without the GIL, rather than
+    yielding to the wait function at every step. Only yield every `!interval`
+    seconds waited, to let the wait function check for signals.
+
+    The generator blocks while waiting, so it must not be used with async
+    wait functions.
+    """
+    cdef libpq.PGconn *pgconn_ptr
+    cdef libpq.PGresult *pgres_buf[_FETCH_MAX_RESULTS]
+    cdef int nresults = 0
+    cdef bint flushed = False
+    cdef bint has_fatal = False
+    cdef float cinterval = interval
+    cdef int fileno = -1
+    cdef int wait_rv = 0
+    cdef int err = 0
+    cdef int rv = 0
+    cdef int i
+    cdef list results = []
+
+    while True:
+        with cython.critical_section(pgconn), nogil:
+            if (pgconn_ptr := pgconn._pgconn_ptr) is not NULL:
+                rv = _flush_and_fetch_loop(
+                    pgconn_ptr,
+                    cinterval,
+                    &flushed,
+                    pgres_buf,
+                    &nresults,
+                    &fileno,
+                    &wait_rv,
+                    &err,
+                )
+        if pgconn_ptr is NULL:
+            raise e.OperationalError("the connection is closed")
+
+        for i in range(nresults):
+            if libpq.PQresultStatus(pgres_buf[i]) == libpq.PGRES_FATAL_ERROR:
+                has_fatal = True
+            results.append(pq.PGresult._from_ptr(pgres_buf[i], pgconn))
+        nresults = 0
+
+        _consume_notifies(pgconn)
+
+        if rv == _FETCH_DONE:
+            return results
+        elif rv == _FETCH_FULL:
+            continue
+        elif rv == _FETCH_INTERRUPT:
+            # Let the wait function check for signals. The socket is normally
+            # writable, so the wait returns immediately.
+            yield WAIT_RW
+        elif rv == _FETCH_CONSUME_ERROR:
+            # Return the error received before the connection broke, if any,
+            # as `fetch_many()` does. See #988.
+            if has_fatal:
+                return results
+            raise e.OperationalError(
+                f"consuming input failed: {pgconn.get_error_message()}")
+        elif rv == _FETCH_FLUSH_ERROR:
+            raise e.OperationalError(f"flushing failed: {pgconn.get_error_message()}")
+        elif rv == _FETCH_SOCKET_ERROR:
+            _raise_socket_closed(fileno)
+        else:
+            wait_c_set_error(wait_rv, err)
