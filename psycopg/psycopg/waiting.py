@@ -18,12 +18,13 @@ import selectors
 from time import monotonic
 from asyncio import Future, get_running_loop, sleep
 from selectors import DefaultSelector
+from collections.abc import Callable
 
 from . import errors as e
 from .abc import RV, PQGen, PQGenConn, ReadyFunc, WaitFunc
 from ._enums import Ready as Ready
 from ._enums import Wait as Wait  # re-exported
-from .pq.abc import PGconn
+from .pq.abc import PGconn, PGresult
 from ._cmodule import _psycopg
 
 WAIT_R = Wait.R
@@ -198,6 +199,28 @@ def wait_connect_gen(
         # Timeout, Ctrl-C, cancellation: don't leave the connection open.
         pgconn.finish()
         raise
+
+
+def wait_execute_gen(
+    pgconn: PGconn, interval: float = 0.0, timeout: float | None = None
+) -> list[PGresult]:
+    """
+    Complete a query sent to the server and return its results.
+
+    :param pgconn: the connection on which the query was sent, for instance
+        using `~PGconn.send_query()`.
+    :param interval: interval (in seconds) to check for other interrupts, e.g.
+        to allow Ctrl-C.
+    :param timeout: maximum time (in seconds) to wait for the results. Raise
+        `~psycopg.errors._WaitTimeout` when it expires. `!None` means no
+        timeout.
+
+    This is the generic implementation of `wait_execute()`, driving the
+    `~psycopg.generators.execute()` generator using `wait()`.
+    """
+    from .generators import execute
+
+    return wait(execute(pgconn), pgconn.socket, interval=interval, timeout=timeout)
 
 
 def _ready_poll(fileno: int, s: Wait) -> int:
@@ -444,6 +467,27 @@ async def wait_connect_async(
         raise
 
 
+async def wait_execute_async(
+    pgconn: PGconn, interval: float = 0.0, timeout: float | None = None
+) -> list[PGresult]:
+    """
+    Coroutine completing a query sent to the server and returning its results.
+
+    :param pgconn: the connection on which the query was sent, for instance
+        using `~PGconn.send_query()`.
+    :param interval: interval (in seconds) to check for other interrupts, e.g.
+        to allow Ctrl-C.
+    :param timeout: maximum time (in seconds) to wait for the results. Raise
+        `~psycopg.errors._WaitTimeout` when it expires. `!None` means no
+        timeout.
+    """
+    from .generators import execute
+
+    return await wait_async(
+        execute(pgconn), pgconn.socket, interval=interval, timeout=timeout
+    )
+
+
 # Specialised implementation of wait functions.
 
 
@@ -647,6 +691,7 @@ if _psycopg:
     wait_c = _psycopg.wait_c
     _ready_c = _psycopg.ready_c
     wait_connect_c = _psycopg.wait_connect_c
+    wait_execute_c = _psycopg.wait_execute_c
 
 
 # Choose the best wait strategy for the platform, and the function checking a
@@ -701,3 +746,14 @@ if _psycopg and wait is wait_c:
     wait_connect = wait_connect_c
 else:
     wait_connect = wait_connect_gen
+
+
+# Function to complete a query sent to the server. The C version doesn't need
+# the GIL at every step of the communication, so it is not slowed down by other
+# busy threads, but it can be used only in the same cases the C wait function
+# can.
+wait_execute: Callable[..., list[PGresult]]
+if _psycopg and wait is wait_c:
+    wait_execute = wait_execute_c
+else:
+    wait_execute = wait_execute_gen

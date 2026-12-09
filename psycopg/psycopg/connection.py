@@ -38,10 +38,10 @@ from .transaction import Transaction
 from ._capabilities import capabilities
 from ._server_cursor import ServerCursor
 from ._conninfo_utils import gssapi_requested
-from ._connection_base import BaseConnection, CursorRow, Notify
+from ._connection_base import _HAS_SEND_CLOSE, BaseConnection, CursorRow, Notify
 
 if TYPE_CHECKING:
-    from .pq.abc import PGconn
+    from .pq.abc import PGconn, PGresult
 
 _WAIT_INTERVAL = 0.1
 
@@ -324,12 +324,28 @@ class Connection(BaseConnection[Row]):
     def commit(self) -> None:
         """Commit any pending transaction to the database."""
         with self.lock:
-            self.wait(self._commit_gen())
+            if self._pipeline:
+                self.wait(self._commit_gen())
+                return
+
+            self._check_commit()
+            if self.pgconn.transaction_status != IDLE:
+                self._run_command(b"COMMIT")
 
     def rollback(self) -> None:
         """Roll back to the start of any pending transaction."""
         with self.lock:
-            self.wait(self._rollback_gen())
+            if self._pipeline:
+                self.wait(self._rollback_gen())
+                return
+
+            self._check_rollback()
+            if self.pgconn.transaction_status == IDLE:
+                return
+
+            self._run_command(b"ROLLBACK")
+            self._prepared.clear()
+            self._run_maintenance()
 
     def cancel_safe(self, *, timeout: float = 30.0) -> None:
         """Cancel the current operation on the connection.
@@ -513,36 +529,94 @@ class Connection(BaseConnection[Row]):
                 gen, self.pgconn.socket, interval=interval, timeout=timeout
             )
         except _INTERRUPTED:
-            if self.pgconn.transaction_status == ACTIVE:
-                # On Ctrl-C, try to cancel the query in the server, otherwise
-                # the connection will remain stuck in ACTIVE state.
-                try:
-                    self._try_cancel(timeout=5.0)
-                    waiting.wait(
-                        gen, self.pgconn.socket, interval=interval, timeout=5.0
-                    )
-                except e.QueryCanceled:
-                    pass  # as expected
-                except e._WaitTimeout:
-                    # The server didn't terminate the query: the connection
-                    # is in an unknown state, so don't wait forever (#1371).
-                    logger.warning(
-                        "query not terminated after cancellation: closing connection"
-                    )
-                    self.pgconn.finish()
-                except BaseException as ex:
-                    # Interrupted again (e.g. a second Ctrl-C) or failed while
-                    # cancelling: the connection is in an unknown state (#1435).
-                    logger.warning(
-                        "query cancellation interrupted (%s): closing connection",
-                        type(ex).__name__,
-                    )
-                    self.pgconn.finish()
-                    # Let a new interruption bubble up, but don't let an error
-                    # replace the interruption we are handling.
-                    if not isinstance(ex, Exception):
-                        raise
+            self._cancel_interrupted(gen, interval)
             raise
+
+    def _wait_execute(self, interval: float = _WAIT_INTERVAL) -> list[PGresult]:
+        """
+        Complete a query sent to the server and return its results.
+
+        Like `wait()` with the `~generators.execute()` generator, but the sync
+        connection doesn't need the GIL at every step, if the wait function
+        allows it.
+        """
+        try:
+            return waiting.wait_execute(self.pgconn, interval=interval)
+        except _INTERRUPTED:
+            self._cancel_interrupted(None, interval)
+            raise
+
+    def _cancel_interrupted(self, gen: PQGen[Any] | None, interval: float) -> None:
+        """
+        Try to cancel the query in progress after an interruption.
+
+        Consume `!gen`, or the results of the query if `!None`, to wait for
+        the server to terminate the query. Close the connection if it doesn't.
+        """
+        if self.pgconn.transaction_status != ACTIVE:
+            return
+
+        # On Ctrl-C, try to cancel the query in the server, otherwise
+        # the connection will remain stuck in ACTIVE state.
+        try:
+            self._try_cancel(timeout=5.0)
+            if gen is not None:
+                waiting.wait(gen, self.pgconn.socket, interval=interval, timeout=5.0)
+            else:
+                waiting.wait_execute(self.pgconn, interval=interval, timeout=5.0)
+        except e.QueryCanceled:
+            pass  # as expected
+        except e._WaitTimeout:
+            # The server didn't terminate the query: the connection
+            # is in an unknown state, so don't wait forever (#1371).
+            logger.warning(
+                "query not terminated after cancellation: closing connection"
+            )
+            self.pgconn.finish()
+        except BaseException as ex:
+            # Interrupted again (e.g. a second Ctrl-C) or failed while
+            # cancelling: the connection is in an unknown state (#1435).
+            logger.warning(
+                "query cancellation interrupted (%s): closing connection",
+                type(ex).__name__,
+            )
+            self.pgconn.finish()
+            # Let a new interruption bubble up, but don't let an error
+            # replace the interruption we are handling.
+            if not isinstance(ex, Exception):
+                raise
+
+    # Implementation of the operations outside a pipeline. They are similar to
+    # the generators in BaseConnection, but they wait for the results using
+    # `_wait_execute()`.
+
+    def _run_command(
+        self, command: QueryNoTemplate, result_format: pq.Format = TEXT
+    ) -> PGresult | None:
+        """Send a command to the backend and receive the result."""
+        if (cmd := self._send_command(command, result_format)) is None:
+            return None
+        return self._command_result(cmd, self._wait_execute())
+
+    def _run_start_query(self) -> None:
+        """Start a transaction if necessary."""
+        if self._autocommit:
+            return
+
+        if self.pgconn.transaction_status != IDLE:
+            return
+
+        self._run_command(self._get_tx_start_command())
+        if self._pipeline:
+            self.wait(self._pipeline._sync_gen())
+
+    def _run_maintenance(self) -> None:
+        """Deallocate the prepared statements no longer needed."""
+        for name in self._prepared.get_maintenance_commands():
+            if name is None or not _HAS_SEND_CLOSE:
+                self._run_command(self._deallocate_command(name))
+            elif self._send_close_prepared(name):
+                self._close_prepared_result(self._wait_execute())
 
     def _set_autocommit(self, value: bool) -> None:
         self.set_autocommit(value)
