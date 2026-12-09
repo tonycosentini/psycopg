@@ -404,6 +404,7 @@ class RenameAsyncToSync(ast.NodeTransformer):  # type: ignore
         "wait_async": "wait",
         "wait_conn_async": "wait_conn",
         "wait_connect_async": "wait_connect",
+        "wait_execute_async": "wait_execute",
         "wait_timeout": "wait",
     }
     _skip_imports = {

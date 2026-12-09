@@ -287,19 +287,19 @@ def acommands(aconn, monkeypatch):
 
 def patch_exec(conn, monkeypatch):
     """Helper to implement the commands fixture both sync and async."""
-    _orig_exec_command = conn._exec_command
+    _orig_send_command = conn._send_command
     L = ListPopAll()
 
-    def _exec_command(command, *args, **kwargs):
+    def _send_command(command, *args, **kwargs):
         if isinstance((cmdcopy := command), bytes):
             cmdcopy = cmdcopy.decode(conn.info.encoding)
         elif isinstance(cmdcopy, sql.Composable):
             cmdcopy = cmdcopy.as_string(conn)
 
         L.append(cmdcopy)
-        return _orig_exec_command(command, *args, **kwargs)
+        return _orig_send_command(command, *args, **kwargs)
 
-    monkeypatch.setattr(conn, "_exec_command", _exec_command)
+    monkeypatch.setattr(conn, "_send_command", _send_command)
     return L
 
 

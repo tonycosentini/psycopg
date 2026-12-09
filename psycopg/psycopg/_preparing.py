@@ -10,7 +10,7 @@ import re
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, TypeAlias
 from collections import OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 from . import pq
 from .abc import PQGen
@@ -208,6 +208,14 @@ class PrepareManager:
         Deallocate unneeded commands in the server, or flush the prepared
         statements server state entirely if necessary.
         """
-        while self._to_flush:
-            name = self._to_flush.popleft()
+        for name in self.get_maintenance_commands():
             yield from conn._deallocate(name)
+
+    def get_maintenance_commands(self) -> Iterator[bytes | None]:
+        """
+        Iterate on the prepared statements to deallocate in the server.
+
+        `!None` means to deallocate all the prepared statements.
+        """
+        while self._to_flush:
+            yield self._to_flush.popleft()

@@ -27,6 +27,7 @@ from ._capabilities import capabilities
 if TYPE_CHECKING:
     from .abc import Transformer
     from .pq.abc import PGconn, PGresult
+    from ._preparing import Key
 
 TEXT = pq.Format.TEXT
 BINARY = pq.Format.BINARY
@@ -290,9 +291,7 @@ class BaseCursor(Generic[ConnectionType, Row]):
                 self._send_prepare(name, pgq)
                 if not self._conn._pipeline:
                     results = yield from execute(self._pgconn)
-                    for result in results:
-                        if result.status == FATAL_ERROR:
-                            raise e.error_from_result(result, encoding=self._encoding)
+                    self._check_prepare_results(results)
             # Then execute it.
             self._send_query_prepared(name, pgq, binary=binary)
 
@@ -310,7 +309,18 @@ class BaseCursor(Generic[ConnectionType, Row]):
 
         # run the query
         results = yield from execute(self._pgconn)
+        self._set_execute_results(results, key, prep, name)
 
+    def _check_prepare_results(self, results: list[PGresult]) -> None:
+        """Raise an exception if preparing a statement failed."""
+        for result in results:
+            if result.status == FATAL_ERROR:
+                raise e.error_from_result(result, encoding=self._encoding)
+
+    def _set_execute_results(
+        self, results: list[PGresult], key: Key | None, prep: Prepare, name: bytes
+    ) -> None:
+        """Process the results of a query run by `_maybe_prepare_gen()`."""
         if key is not None:
             self._conn._prepared.validate(key, prep, name, results)
 
@@ -377,6 +387,11 @@ class BaseCursor(Generic[ConnectionType, Row]):
         It is implemented as a generator because it may send additional queries,
         such as `begin`.
         """
+        self._reset_for_query(query)
+        yield from self._conn._start_query()
+
+    def _reset_for_query(self, query: Query | None = None) -> None:
+        """Reset the cursor state to run a new query, for `_start_query()`."""
         if self.closed:
             raise e.InterfaceError("the cursor is closed")
 
@@ -384,7 +399,6 @@ class BaseCursor(Generic[ConnectionType, Row]):
         if not self._last_query or (self._last_query is not query):
             self._last_query = None
             self._tx = adapt.Transformer(self)
-        yield from self._conn._start_query()
 
     def _start_copy_gen(
         self, statement: Query, params: Params | None = None
