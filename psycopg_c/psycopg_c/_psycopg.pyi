@@ -74,6 +74,9 @@ def wait_connect_c(
     timeout: float | None = None,
     encoding: str = "utf-8",
 ) -> None: ...
+def flush_and_fetch_c(
+    pgconn: PGconn, interval: float = 0.1
+) -> abc.PQGen[list[PGresult]]: ...
 
 # Copy support
 def format_row_text(

@@ -1,4 +1,5 @@
 import time
+import threading
 from functools import partial
 from collections import deque
 
@@ -75,6 +76,120 @@ def test_cancel(pgconn, generators):
     assert res.error_field(pq.DiagnosticField.SQLSTATE) == b"57014"
     while pgconn.is_busy():
         pgconn.consume_input()
+
+
+only_c = pytest.mark.skipif("psycopg.pq.__impl__ == 'python'", reason="C only")
+fetch_waitfns = ["wait_c", "wait_selector"]
+
+
+@only_c
+@pytest.mark.parametrize("waitfn", fetch_waitfns)
+@pytest.mark.parametrize("nqueries", [1, 2, 16, 17, 40])
+def test_flush_and_fetch(pgconn, generators, waitfn, nqueries):
+    pgconn.send_query(";".join(f"select {i}" for i in range(nqueries)).encode())
+    gen = generators.flush_and_fetch_c(pgconn)
+    results = getattr(waiting, waitfn)(gen, pgconn.socket)
+    assert [res.status for res in results] == [pq.ExecStatus.TUPLES_OK] * nqueries
+    assert [res.get_value(0, 0) for res in results] == [
+        str(i).encode() for i in range(nqueries)
+    ]
+
+
+@only_c
+@pytest.mark.parametrize("waitfn", fetch_waitfns)
+def test_flush_and_fetch_error(pgconn, generators, waitfn):
+    pgconn.send_query(b"select 1; select 1 / 0; select 2")
+    gen = generators.flush_and_fetch_c(pgconn)
+    results = getattr(waiting, waitfn)(gen, pgconn.socket)
+    assert [res.status for res in results] == [
+        pq.ExecStatus.TUPLES_OK,
+        pq.ExecStatus.FATAL_ERROR,
+    ]
+
+
+@only_c
+def test_flush_and_fetch_large_query(pgconn, generators):
+    pgconn.nonblocking = 1
+    data = b"x" * (16 * 1024 * 1024)
+    pgconn.send_query_params(b"select length($1)", [data])
+    results = waiting.wait_c(generators.flush_and_fetch_c(pgconn), pgconn.socket)
+    assert results[0].get_value(0, 0) == str(len(data)).encode()
+
+
+@only_c
+def test_flush_and_fetch_copy(pgconn, generators):
+    pgconn.send_query(b"copy (select 1) to stdout")
+    results = waiting.wait_c(generators.flush_and_fetch_c(pgconn), pgconn.socket)
+    assert [res.status for res in results] == [pq.ExecStatus.COPY_OUT]
+
+
+@only_c
+@pytest.mark.slow
+def test_flush_and_fetch_interval(pgconn, generators):
+    pgconn.send_query(b"select pg_sleep(0.5)")
+    gen = generators.flush_and_fetch_c(pgconn, interval=0.05)
+    waits = []
+    with pytest.raises(StopIteration) as ex:
+        waits.append(gen.send(None))
+        while True:
+            waits.append(gen.send(waiting.Ready.W))
+
+    # The generator only yields to let the wait function check for signals.
+    assert set(waits) == {waiting.Wait.RW}
+    assert 3 <= len(waits) <= 11
+    assert ex.value.value[0].status == pq.ExecStatus.TUPLES_OK
+
+
+@only_c
+@pytest.mark.crdb_skip("notify")
+def test_flush_and_fetch_notify(pgconn, generators, conn):
+    notifies: list[pq.PGnotify] = []
+    pgconn.notify_handler = notifies.append
+    pgconn.send_query(b"listen test_flush_and_fetch")
+    waiting.wait_c(generators.flush_and_fetch_c(pgconn), pgconn.socket)
+
+    conn.autocommit = True
+    conn.execute("notify test_flush_and_fetch, 'hello'")
+    time.sleep(0.1)
+
+    pgconn.send_query(b"select 1")
+    results = waiting.wait_c(generators.flush_and_fetch_c(pgconn), pgconn.socket)
+    assert results[0].status == pq.ExecStatus.TUPLES_OK
+    assert [(n.relname, n.extra) for n in notifies] == [
+        (b"test_flush_and_fetch", b"hello")
+    ]
+
+
+@only_c
+def test_flush_and_fetch_closed(pgconn, generators):
+    pgconn.send_query(b"select 1")
+    gen = generators.flush_and_fetch_c(pgconn)
+    pgconn.finish()
+    with pytest.raises(psycopg.OperationalError, match="connection is closed"):
+        waiting.wait_c(gen, 0)
+
+
+@pytest.mark.slow
+@pytest.mark.crdb_skip("pg_terminate_backend")
+@pytest.mark.parametrize("genname", ["execute", "flush_and_fetch_c"])
+def test_flush_and_fetch_terminated(pgconn, generators, conn, genname):
+    # The error received before the server closed the connection is returned
+    # as a result, rather than the failure to read from the socket. See #988.
+    if not hasattr(generators, genname):
+        pytest.skip(f"{genname} not available")
+    conn.autocommit = True
+    pgconn.send_query(b"select pg_sleep(10)")
+    gen = getattr(generators, genname)(pgconn)
+    timer = threading.Timer(
+        0.2, conn.execute, ["select pg_terminate_backend(%s)", [pgconn.backend_pid]]
+    )
+    timer.start()
+    try:
+        results = waiting.wait(gen, pgconn.socket, interval=0.1)
+    finally:
+        timer.join()
+    assert results[-1].status == pq.ExecStatus.FATAL_ERROR
+    assert results[-1].error_field(pq.DiagnosticField.SQLSTATE) == b"57P01"
 
 
 @pytest.fixture

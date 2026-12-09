@@ -24,6 +24,8 @@ Psycopg 3.4.0 (unreleased)
 
 .. rubric:: Other changes
 
+- Reduce the latency of queries in multi-threaded programs, by waiting for
+  the results without releasing and reacquiring the GIL at every step.
 - Add `connecting_class()`, `pq.AuthDataRequest`,
   `pq.OAuthBearerRequest`, `pq.OAuthBearerRequestV2`, `pq.PromptOAuthDevice`,
   `pq.AuthData`, `pq.get_auth_data_hook()`, `Capabilities.has_oauth_hook()`,

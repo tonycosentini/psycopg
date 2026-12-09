@@ -21,7 +21,7 @@ from ._compat import Template
 from .pq.misc import connection_summary
 from ._queries import PostgresClientQuery, PostgresQuery
 from ._preparing import Prepare
-from .generators import execute, fetch, send
+from .generators import fetch, send
 from ._capabilities import capabilities
 
 if TYPE_CHECKING:
@@ -289,7 +289,7 @@ class BaseCursor(Generic[ConnectionType, Row]):
             if prep is Prepare.SHOULD:
                 self._send_prepare(name, pgq)
                 if not self._conn._pipeline:
-                    results = yield from execute(self._pgconn)
+                    results = yield from self._conn._flush_and_fetch(self._pgconn)
                     for result in results:
                         if result.status == FATAL_ERROR:
                             raise e.error_from_result(result, encoding=self._encoding)
@@ -309,7 +309,7 @@ class BaseCursor(Generic[ConnectionType, Row]):
             return
 
         # run the query
-        results = yield from execute(self._pgconn)
+        results = yield from self._conn._flush_and_fetch(self._pgconn)
 
         if key is not None:
             self._conn._prepared.validate(key, prep, name, results)
@@ -407,7 +407,7 @@ class BaseCursor(Generic[ConnectionType, Row]):
         query = self._convert_query(statement)
 
         self._execute_send(query, binary=False)
-        if len(results := (yield from execute(self._pgconn))) != 1:
+        if len(results := (yield from self._conn._flush_and_fetch(self._pgconn))) != 1:
             raise e.ProgrammingError("COPY cannot be mixed with other operations")
 
         self._check_copy_result(results[0])
