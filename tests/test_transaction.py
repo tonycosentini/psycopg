@@ -70,14 +70,14 @@ def test_cant_reenter_active(conn, svcconn):
 @crdb_skip_external_observer
 def test_interrupted_enter(conn, svcconn, monkeypatch):
     """If entering is interrupted (e.g. cancelled) the transaction is undone."""
-    wait = conn.wait
+    run_command = conn._run_command
 
-    def wait_interrupted(*args, **kwargs):
+    def run_interrupted(*args, **kwargs):
         monkeypatch.undo()
-        wait(*args, **kwargs)
+        run_command(*args, **kwargs)
         raise ExpectedException("interrupted")
 
-    monkeypatch.setattr(conn, "wait", wait_interrupted)
+    monkeypatch.setattr(conn, "_run_command", run_interrupted)
     tx = Transaction(conn)
     with pytest.raises(ExpectedException):
         with tx:
@@ -93,15 +93,15 @@ def test_interrupted_enter(conn, svcconn, monkeypatch):
 def test_interrupted_enter_broken(conn_cls, dsn, monkeypatch):
     """If entering fails on a broken connection the transaction is failed."""
     conn = conn_cls.connect(dsn)
-    wait = conn.wait
+    run_command = conn._run_command
 
-    def wait_broken(*args, **kwargs):
+    def run_broken(*args, **kwargs):
         monkeypatch.undo()
-        wait(*args, **kwargs)
+        run_command(*args, **kwargs)
         conn.close()
         raise ExpectedException("broken")
 
-    monkeypatch.setattr(conn, "wait", wait_broken)
+    monkeypatch.setattr(conn, "_run_command", run_broken)
     tx = Transaction(conn)
     with pytest.raises(ExpectedException):
         with tx:

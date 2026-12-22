@@ -24,6 +24,7 @@ from ._pipeline_async import AsyncPipeline
 if TYPE_CHECKING:
     from .connection_async import AsyncConnection
 
+IDLE = pq.TransactionStatus.IDLE
 ACTIVE = pq.TransactionStatus.ACTIVE
 
 
@@ -130,37 +131,30 @@ class AsyncCursor(BaseCursor["AsyncConnection[Any]", Row]):
         binary: bool | None = None,
     ) -> None:
         """
-        Implement `execute()` outside a pipeline.
+        Like `_execute_gen()`, but use `_wait_execute()` to wait.
 
-        Like `_execute_gen()`, but wait for the results using the connection
-        `_wait_execute()`.
+        Only for use out of pipeline mode.
         """
+        conn = self._conn
         self._reset_for_query(query)
-        await self._conn._run_start_query()
+        if not conn._autocommit and self._pgconn.transaction_status == IDLE:
+            await conn._run_command(conn._get_tx_start_command())
         pgq = self._convert_query(query, params)
 
-        # Check if the query is prepared or needs preparing
         prep, name = self._get_prepared(pgq, prepare)
+        if prep is Prepare.SHOULD:
+            self._send_prepare(name, pgq)
+            self._check_prepare_results(await conn._wait_execute())
         if prep is Prepare.NO:
-            # The query must be executed without preparing
             self._execute_send(pgq, binary=binary)
         else:
-            # If the query is not already prepared, prepare it.
-            if prep is Prepare.SHOULD:
-                self._send_prepare(name, pgq)
-                self._check_prepare_results(await self._conn._wait_execute())
-            # Then execute it.
             self._send_query_prepared(name, pgq, binary=binary)
 
-        # Update the prepare state of the query.
-        key = self._conn._prepared.maybe_add_to_cache(pgq, prep, name)
-
-        # run the query
-        results = await self._conn._wait_execute()
-        self._set_execute_results(results, key, prep, name)
+        key = conn._prepared.maybe_add_to_cache(pgq, prep, name)
+        self._set_execute_results(await conn._wait_execute(), key, prep, name)
 
         self._last_query = query
-        await self._conn._run_maintenance()
+        await conn.wait(conn._prepared.maintain_gen(conn))
 
     async def executemany(
         self, query: Query, params_seq: Iterable[Params], *, returning: bool = False

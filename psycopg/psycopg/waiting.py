@@ -201,9 +201,7 @@ def wait_connect_gen(
         raise
 
 
-def wait_execute_gen(
-    pgconn: PGconn, interval: float = 0.0, timeout: float | None = None
-) -> list[PGresult]:
+def wait_execute_gen(pgconn: PGconn, interval: float = 0.0) -> list[PGresult]:
     """
     Complete a query sent to the server and return its results.
 
@@ -211,16 +209,13 @@ def wait_execute_gen(
         using `~PGconn.send_query()`.
     :param interval: interval (in seconds) to check for other interrupts, e.g.
         to allow Ctrl-C.
-    :param timeout: maximum time (in seconds) to wait for the results. Raise
-        `~psycopg.errors._WaitTimeout` when it expires. `!None` means no
-        timeout.
 
     This is the generic implementation of `wait_execute()`, driving the
     `~psycopg.generators.execute()` generator using `wait()`.
     """
     from .generators import execute
 
-    return wait(execute(pgconn), pgconn.socket, interval=interval, timeout=timeout)
+    return wait(execute(pgconn), pgconn.socket, interval=interval)
 
 
 def _ready_poll(fileno: int, s: Wait) -> int:
@@ -467,9 +462,7 @@ async def wait_connect_async(
         raise
 
 
-async def wait_execute_async(
-    pgconn: PGconn, interval: float = 0.0, timeout: float | None = None
-) -> list[PGresult]:
+async def wait_execute_async(pgconn: PGconn, interval: float = 0.0) -> list[PGresult]:
     """
     Coroutine completing a query sent to the server and returning its results.
 
@@ -477,15 +470,10 @@ async def wait_execute_async(
         using `~PGconn.send_query()`.
     :param interval: interval (in seconds) to check for other interrupts, e.g.
         to allow Ctrl-C.
-    :param timeout: maximum time (in seconds) to wait for the results. Raise
-        `~psycopg.errors._WaitTimeout` when it expires. `!None` means no
-        timeout.
     """
     from .generators import execute
 
-    return await wait_async(
-        execute(pgconn), pgconn.socket, interval=interval, timeout=timeout
-    )
+    return await wait_async(execute(pgconn), pgconn.socket, interval=interval)
 
 
 # Specialised implementation of wait functions.

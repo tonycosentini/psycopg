@@ -228,6 +228,23 @@ def test_execute_many_results(conn):
     assert cur.nextset() is None
 
 
+def test_execute_lots_of_results(conn):
+    # More results than the C implementation fetches in one go.
+    cur = conn.execute("; ".join([f"select {i}" for i in range(50)]))
+    got = []
+    for res in cur.results():
+        got += res.fetchall()
+    assert got == [(i,) for i in range(50)]
+
+
+def test_execute_big_query(conn):
+    # A query too big to be sent to the server in one go.
+    size = 10 * 1024 * 1024
+    cur = conn.cursor()
+    cur.execute(ph(cur, "select length(%s)"), ["x" * size])
+    assert cur.fetchone() == (size,)
+
+
 def test_set_results(conn):
     cur = conn.cursor()
 

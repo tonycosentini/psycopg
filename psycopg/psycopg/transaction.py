@@ -14,7 +14,7 @@ from collections.abc import Iterator
 
 from . import errors as e
 from . import pq, sql
-from .abc import ConnectionType, PQGen
+from .abc import ConnectionType
 from ._compat import Self
 from .pq.misc import connection_summary
 
@@ -115,48 +115,20 @@ class BaseTransaction(Generic[ConnectionType]):
         if self.status != self.Status.NOT_STARTED:
             raise TypeError("transaction blocks can be used only once")
 
-    def _enter_gen(self) -> PQGen[None]:
+    def _start_enter(self) -> None:
+        """Update the state of the object before running the enter commands."""
         self.status = self.Status.ACTIVE
-
         self._push_savepoint()
-        for command in self._get_enter_commands():
-            yield from self._conn._exec_command(command)
 
-    def _exit_gen(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> PQGen[bool]:
-        if not exc_val and not self.force_rollback:
-            yield from self._commit_gen()
-            return False
-        else:
-            # try to rollback, but if there are problems (connection in a bad
-            # state) just warn without clobbering the exception bubbling up.
-            try:
-                return (yield from self._rollback_gen(exc_val))
-            except OutOfOrderTransactionNesting:
-                # Clobber an exception happened in the block with the exception
-                # caused by out-of-order transaction detected, so make the
-                # behaviour consistent with _commit_gen and to make sure the
-                # user fixes this condition, which is unrelated from
-                # operational error that might arise in the block.
-                raise
-            except Exception as exc2:
-                logger.warning("error ignored in rollback of %s: %s", self, exc2)
-                return False
-
-    def _commit_gen(self) -> PQGen[None]:
+    def _start_commit(self) -> None:
+        """Update the state of the object before running the commit commands."""
         ex = self._pop_savepoint("commit")
         self.status = self.Status.COMMITTED
         if ex:
             raise ex
 
-        for command in self._get_commit_commands():
-            yield from self._conn._exec_command(command)
-
-    def _rollback_gen(self, exc_val: BaseException | None) -> PQGen[bool]:
+    def _start_rollback(self, exc_val: BaseException | None) -> None:
+        """Update the state of the object before running the rollback commands."""
         if isinstance(exc_val, Rollback):
             logger.debug(f"{self._conn}: Explicit rollback from: ", exc_info=True)
 
@@ -168,20 +140,22 @@ class BaseTransaction(Generic[ConnectionType]):
             self.status = self.Status.ROLLED_BACK_WITH_ERROR
 
         if ex:
+            # Clobber an exception happened in the block with the exception
+            # caused by out-of-order transaction detected, so make the
+            # behaviour consistent with _start_commit() and to make sure the
+            # user fixes this condition, which is unrelated from
+            # operational error that might arise in the block.
             raise ex
 
-        for command in self._get_rollback_commands():
-            yield from self._conn._exec_command(command)
-
-        # Also clear the prepared statements cache.
+        # Also clear the prepared statements cache. Do it before running the
+        # commands, so that it is not skipped if they are interrupted.
         self._conn._prepared.clear()
-        yield from self._conn._prepared.maintain_gen(self._conn)
 
-        if isinstance(exc_val, Rollback):
-            if not exc_val.transaction or exc_val.transaction is self:
-                return True  # Swallow the exception
-
-        return False
+    def _is_swallowed(self, exc_val: BaseException | None) -> bool:
+        """Return `!True` if, after a rollback, `!exc_val` shouldn't propagate."""
+        return isinstance(exc_val, Rollback) and (
+            not exc_val.transaction or exc_val.transaction is self
+        )
 
     def _get_enter_commands(self) -> Iterator[bytes]:
         if self._outer_transaction:
@@ -273,12 +247,14 @@ class Transaction(BaseTransaction["Connection[Any]"]):
         with self._conn.lock:
             self._check_enter()
             try:
-                self._conn.wait(self._enter_gen())
+                self._start_enter()
+                for command in self._get_enter_commands():
+                    self._conn._run_command(command)
             except BaseException as ex:
                 # Undo the enter if it was interrupted (e.g. by Ctrl-C)
                 # as __exit__ won't be called.
                 if self.pgconn.status == OK:
-                    self._conn.wait(self._exit_gen(type(ex), ex, None))
+                    self._exit(ex)
                 else:
                     self.status = self.Status.FAILED
                 raise
@@ -292,10 +268,30 @@ class Transaction(BaseTransaction["Connection[Any]"]):
     ) -> bool:
         if self.pgconn.status == OK:
             with self._conn.lock:
-                return self._conn.wait(self._exit_gen(exc_type, exc_val, exc_tb))
+                return self._exit(exc_val)
         else:
             self.status = self.Status.FAILED
             return False
+
+    def _exit(self, exc_val: BaseException | None) -> bool:
+        if not exc_val and not self.force_rollback:
+            self._start_commit()
+            for command in self._get_commit_commands():
+                self._conn._run_command(command)
+            return False
+
+        self._start_rollback(exc_val)
+        # try to rollback, but if there are problems (connection in a bad
+        # state) just warn without clobbering the exception bubbling up.
+        try:
+            for command in self._get_rollback_commands():
+                self._conn._run_command(command)
+            self._conn.wait(self._conn._prepared.maintain_gen(self._conn))
+        except Exception as exc2:
+            logger.warning("error ignored in rollback of %s: %s", self, exc2)
+            return False
+
+        return self._is_swallowed(exc_val)
 
 
 class AsyncTransaction(BaseTransaction["AsyncConnection[Any]"]):
@@ -314,12 +310,14 @@ class AsyncTransaction(BaseTransaction["AsyncConnection[Any]"]):
         async with self._conn.lock:
             self._check_enter()
             try:
-                await self._conn.wait(self._enter_gen())
+                self._start_enter()
+                for command in self._get_enter_commands():
+                    await self._conn._run_command(command)
             except BaseException as ex:
                 # Undo the enter if it was interrupted (e.g. by a cancellation)
                 # as __aexit__ won't be called.
                 if self.pgconn.status == OK:
-                    await self._conn.wait(self._exit_gen(type(ex), ex, None))
+                    await self._exit(ex)
                 else:
                     self.status = self.Status.FAILED
                 raise
@@ -333,7 +331,27 @@ class AsyncTransaction(BaseTransaction["AsyncConnection[Any]"]):
     ) -> bool:
         if self.pgconn.status == OK:
             async with self._conn.lock:
-                return await self._conn.wait(self._exit_gen(exc_type, exc_val, exc_tb))
+                return await self._exit(exc_val)
         else:
             self.status = self.Status.FAILED
             return False
+
+    async def _exit(self, exc_val: BaseException | None) -> bool:
+        if not exc_val and not self.force_rollback:
+            self._start_commit()
+            for command in self._get_commit_commands():
+                await self._conn._run_command(command)
+            return False
+
+        self._start_rollback(exc_val)
+        # try to rollback, but if there are problems (connection in a bad
+        # state) just warn without clobbering the exception bubbling up.
+        try:
+            for command in self._get_rollback_commands():
+                await self._conn._run_command(command)
+            await self._conn.wait(self._conn._prepared.maintain_gen(self._conn))
+        except Exception as exc2:
+            logger.warning("error ignored in rollback of %s: %s", self, exc2)
+            return False
+
+        return self._is_swallowed(exc_val)

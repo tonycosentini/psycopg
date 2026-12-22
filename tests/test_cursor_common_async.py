@@ -226,6 +226,23 @@ async def test_execute_many_results(aconn):
     assert cur.nextset() is None
 
 
+async def test_execute_lots_of_results(aconn):
+    # More results than the C implementation fetches in one go.
+    cur = await aconn.execute("; ".join([f"select {i}" for i in range(50)]))
+    got = []
+    async for res in cur.results():
+        got += await res.fetchall()
+    assert got == [(i,) for i in range(50)]
+
+
+async def test_execute_big_query(aconn):
+    # A query too big to be sent to the server in one go.
+    size = 10 * 1024 * 1024
+    cur = aconn.cursor()
+    await cur.execute(ph(cur, "select length(%s)"), ["x" * size])
+    assert (await cur.fetchone()) == (size,)
+
+
 async def test_set_results(aconn):
     cur = aconn.cursor()
 

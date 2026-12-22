@@ -590,7 +590,6 @@ cdef enum:
     _EXECUTE_DONE = 0  # all the results are fetched
     _EXECUTE_FULL  # the results buffer is full: empty it and call again
     _EXECUTE_INTERRUPT  # check for signals and call again
-    _EXECUTE_TIMEOUT  # the deadline expired
     _EXECUTE_FLUSH_ERROR  # PQflush() failed
     _EXECUTE_CONSUME_ERROR  # PQconsumeInput() failed
     _EXECUTE_SOCKET_ERROR  # the socket is in error (closed?)
@@ -600,25 +599,8 @@ cdef enum:
     _EXECUTE_MAX_RESULTS = 16
 
 
-cdef inline float _execute_timeout(
-    bint has_deadline, double deadline, float interval
-) noexcept nogil:
-    cdef double remaining
-    if has_deadline:
-        remaining = deadline - monotonic_nogil()
-        if remaining < interval:
-            return <float>remaining if remaining > 0.0 else 0.0
-    return interval
-
-
-cdef inline int _execute_wait_failed(
-    int ready, bint has_deadline, double deadline, int *wait_rv
-) noexcept nogil:
-    if ready == 0:
-        if has_deadline and monotonic_nogil() >= deadline:
-            return _EXECUTE_TIMEOUT
-        return _EXECUTE_INTERRUPT
-    elif ready == CWAIT_EINTR:
+cdef inline int _execute_wait_failed(int ready, int *wait_rv) noexcept nogil:
+    if ready == 0 or ready == CWAIT_EINTR:
         return _EXECUTE_INTERRUPT
     elif ready == CWAIT_SOCKET_ERROR:
         return _EXECUTE_SOCKET_ERROR
@@ -629,8 +611,6 @@ cdef inline int _execute_wait_failed(
 
 cdef int _execute_loop(
     libpq.PGconn *pgconn_ptr,
-    bint has_deadline,
-    double deadline,
     float interval,
     bint *flushed,
     libpq.PGresult **results,
@@ -664,39 +644,22 @@ cdef int _execute_loop(
             break
 
         fileno[0] = libpq.PQsocket(pgconn_ptr)
-        ready = wait_c_nogil(
-            fileno[0],
-            SELECT_EV_READ | SELECT_EV_WRITE,
-            _execute_timeout(has_deadline, deadline, interval),
-            err,
-        )
+        ready = wait_c_nogil(fileno[0], SELECT_EV_READ | SELECT_EV_WRITE, interval, err)
         if ready <= 0:
-            return _execute_wait_failed(ready, has_deadline, deadline, wait_rv)
+            return _execute_wait_failed(ready, wait_rv)
         if ready & SELECT_EV_READ:
             # This call may read notifies, which will be passed to Python later.
             if libpq.PQconsumeInput(pgconn_ptr) != 1:
                 return _EXECUTE_CONSUME_ERROR
-        if has_deadline and monotonic_nogil() >= deadline:
-            return _EXECUTE_TIMEOUT
 
     while nresults[0] < _EXECUTE_MAX_RESULTS:
         if libpq.PQisBusy(pgconn_ptr):
             fileno[0] = libpq.PQsocket(pgconn_ptr)
-            ready = wait_c_nogil(
-                fileno[0],
-                SELECT_EV_READ,
-                _execute_timeout(has_deadline, deadline, interval),
-                err,
-            )
+            ready = wait_c_nogil(fileno[0], SELECT_EV_READ, interval, err)
             if ready <= 0:
-                return _execute_wait_failed(ready, has_deadline, deadline, wait_rv)
+                return _execute_wait_failed(ready, wait_rv)
             if libpq.PQconsumeInput(pgconn_ptr) != 1:
                 return _EXECUTE_CONSUME_ERROR
-            # Check the deadline after reading, so that the data already
-            # available is processed, but a peer always ready can't keep us
-            # here forever.
-            if has_deadline and monotonic_nogil() >= deadline:
-                return _EXECUTE_TIMEOUT
             continue
 
         pgres = libpq.PQgetResult(pgconn_ptr)
@@ -718,9 +681,7 @@ cdef int _execute_loop(
     return _EXECUTE_FULL
 
 
-def wait_execute_c(
-    pq.PGconn pgconn, interval = 0.0, timeout = None
-) -> list[PGresult]:
+def wait_execute_c(pq.PGconn pgconn, interval = 0.0) -> list[PGresult]:
     """
     Complete a query sent to the server and return its results.
 
@@ -734,8 +695,6 @@ def wait_execute_c(
     cdef bint flushed = False
     cdef bint has_fatal = False
     cdef float cinterval
-    cdef double deadline = 0.0
-    cdef bint has_deadline = False
     cdef int fileno = -1
     cdef int wait_rv = 0
     cdef int err = 0
@@ -750,17 +709,11 @@ def wait_execute_c(
     if cinterval < 0.0:
         cinterval = 0.0
 
-    if timeout is not None:
-        has_deadline = True
-        deadline = monotonic_nogil() + float(timeout)
-
     while True:
         with cython.critical_section(pgconn), nogil:
             if (pgconn_ptr := pgconn._pgconn_ptr) is not NULL:
                 rv = _execute_loop(
                     pgconn_ptr,
-                    has_deadline,
-                    deadline,
                     cinterval,
                     &flushed,
                     pgres_buf,
@@ -786,8 +739,6 @@ def wait_execute_c(
             continue
         elif rv == _EXECUTE_INTERRUPT:
             PyErr_CheckSignals()
-        elif rv == _EXECUTE_TIMEOUT:
-            raise e._WaitTimeout("wait timeout expired")
         elif rv == _EXECUTE_CONSUME_ERROR:
             # Return the error received before the connection broke, if any,
             # as `fetch_many()` does. See #988.

@@ -155,6 +155,28 @@ def test_deallocate_failed_execution_rollback(conn):
     assert len(stmts) == 0
 
 
+@pytest.mark.parametrize("block", [True, False])
+def test_interrupted_rollback_clears_state(conn, monkeypatch, block):
+    """The statements are forgotten even if rolling back is interrupted."""
+    run_command = conn._run_command
+
+    def run_interrupted(command):
+        run_command(command)
+        if command == b"ROLLBACK":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(conn, "_run_command", run_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        if block:
+            with conn.transaction(force_rollback=True):
+                conn.execute("select 1", prepare=True)
+        else:
+            conn.execute("select 1", prepare=True)
+            conn.rollback()
+
+    assert not conn._prepared._names
+
+
 @pytest.mark.parametrize(
     "query",
     [

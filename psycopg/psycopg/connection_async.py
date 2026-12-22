@@ -34,7 +34,7 @@ from .cursor_async import AsyncCursor
 from ._capabilities import capabilities
 from ._conninfo_utils import gssapi_requested
 from ._pipeline_async import AsyncPipeline
-from ._connection_base import _HAS_SEND_CLOSE, BaseConnection, CursorRow, Notify
+from ._connection_base import BaseConnection, CursorRow, Notify
 from ._server_cursor_async import AsyncServerCursor
 
 if True:  # ASYNC
@@ -370,9 +370,11 @@ class AsyncConnection(BaseConnection[Row]):
             if self.pgconn.transaction_status == IDLE:
                 return
 
-            await self._run_command(b"ROLLBACK")
+            # Clear the prepared statements cache before running the command, so
+            # that it is not skipped if the command is interrupted.
             self._prepared.clear()
-            await self._run_maintenance()
+            await self._run_command(b"ROLLBACK")
+            await self.wait(self._prepared.maintain_gen(self))
 
     async def cancel_safe(self, *, timeout: float = 30.0) -> None:
         """Cancel the current operation on the connection.
@@ -567,29 +569,17 @@ class AsyncConnection(BaseConnection[Row]):
             await self._cancel_interrupted(gen, interval)
             raise
 
-    async def _wait_execute(self, interval: float = _WAIT_INTERVAL) -> list[PGresult]:
-        """
-        Complete a query sent to the server and return its results.
-
-        Like `wait()` with the `~generators.execute()` generator, but the sync
-        connection doesn't need the GIL at every step, if the wait function
-        allows it.
-        """
+    async def _wait_execute(self) -> list[PGresult]:
+        """Like `wait(generators.execute())`, but use `waiting.wait_execute()`."""
         try:
-            return await waiting.wait_execute_async(self.pgconn, interval=interval)
+            return await waiting.wait_execute_async(self.pgconn, _WAIT_INTERVAL)
         except _INTERRUPTED:
-            await self._cancel_interrupted(None, interval)
+            gen = generators.execute(self.pgconn)
+            await self._cancel_interrupted(gen, _WAIT_INTERVAL)
             raise
 
-    async def _cancel_interrupted(
-        self, gen: PQGen[Any] | None, interval: float
-    ) -> None:
-        """
-        Try to cancel the query in progress after an interruption.
-
-        Consume `!gen`, or the results of the query if `!None`, to wait for
-        the server to terminate the query. Close the connection if it doesn't.
-        """
+    async def _cancel_interrupted(self, gen: PQGen[Any], interval: float) -> None:
+        """Cancel the query in progress after an interruption and consume `!gen`."""
         if self.pgconn.transaction_status != ACTIVE:
             return
 
@@ -597,14 +587,9 @@ class AsyncConnection(BaseConnection[Row]):
         # the connection will remain stuck in ACTIVE state.
         try:
             await self._try_cancel(timeout=5.0)
-            if gen is not None:
-                await waiting.wait_async(
-                    gen, self.pgconn.socket, interval=interval, timeout=5.0
-                )
-            else:
-                await waiting.wait_execute_async(
-                    self.pgconn, interval=interval, timeout=5.0
-                )
+            await waiting.wait_async(
+                gen, self.pgconn.socket, interval=interval, timeout=5.0
+            )
         except e.QueryCanceled:
             pass  # as expected
         except e._WaitTimeout:
@@ -627,37 +612,10 @@ class AsyncConnection(BaseConnection[Row]):
             if not isinstance(ex, Exception):
                 raise
 
-    # Implementation of the operations outside a pipeline. They are similar to
-    # the generators in BaseConnection, but they wait for the results using
-    # `_wait_execute()`.
-
-    async def _run_command(
-        self, command: QueryNoTemplate, result_format: pq.Format = TEXT
-    ) -> PGresult | None:
-        """Send a command to the backend and receive the result."""
-        if (cmd := self._send_command(command, result_format)) is None:
-            return None
-        return self._command_result(cmd, await self._wait_execute())
-
-    async def _run_start_query(self) -> None:
-        """Start a transaction if necessary."""
-        if self._autocommit:
-            return
-
-        if self.pgconn.transaction_status != IDLE:
-            return
-
-        await self._run_command(self._get_tx_start_command())
-        if self._pipeline:
-            await self.wait(self._pipeline._sync_gen())
-
-    async def _run_maintenance(self) -> None:
-        """Deallocate the prepared statements no longer needed."""
-        for name in self._prepared.get_maintenance_commands():
-            if name is None or not _HAS_SEND_CLOSE:
-                await self._run_command(self._deallocate_command(name))
-            elif self._send_close_prepared(name):
-                self._close_prepared_result(await self._wait_execute())
+    async def _run_command(self, command: QueryNoTemplate) -> None:
+        """Like `_exec_command()`, but use `_wait_execute()` to wait."""
+        if (cmd := self._send_command(command)) is not None:
+            self._check_command_results(cmd, await self._wait_execute())
 
     def _set_autocommit(self, value: bool) -> None:
         if True:  # ASYNC

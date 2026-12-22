@@ -74,9 +74,7 @@ def wait_connect_c(
     timeout: float | None = None,
     encoding: str = "utf-8",
 ) -> None: ...
-def wait_execute_c(
-    pgconn: PGconn, interval: float = 0.0, timeout: float | None = None
-) -> list[PGresult]: ...
+def wait_execute_c(pgconn: PGconn, interval: float = 0.0) -> list[PGresult]: ...
 
 # Copy support
 def format_row_text(

@@ -442,13 +442,13 @@ class BaseConnection(Generic[Row]):
             return None
 
         results = yield from generators.execute(self.pgconn)
-        return self._command_result(cmd, results)
+        return self._check_command_results(cmd, results)
 
     def _send_command(
         self, command: QueryNoTemplate, result_format: pq.Format = TEXT
     ) -> bytes | None:
         """
-        Send a command for `_exec_command()` without waiting for its result.
+        Send a command to the backend without waiting for its result.
 
         Return the command sent, or `!None` if it was queued in a pipeline.
         """
@@ -477,9 +477,12 @@ class BaseConnection(Generic[Row]):
             self.pgconn.send_query(command)
         else:
             self.pgconn.send_query_params(command, None, result_format=result_format)
+
         return command
 
-    def _command_result(self, command: bytes, results: list[PGresult]) -> PGresult:
+    def _check_command_results(
+        self, command: bytes, results: list[PGresult]
+    ) -> PGresult:
         """Return the result of a command sent by `_send_command()`."""
         if len(results) != 1:
             raise e.InternalError(
@@ -509,37 +512,21 @@ class BaseConnection(Generic[Row]):
         protocol-level Close from 1.21 and DEALLOCATE ALL from 1.22.
         """
         if name is None or not _HAS_SEND_CLOSE:
-            yield from self._exec_command(self._deallocate_command(name))
+            stmt = b"DEALLOCATE " + name if name is not None else b"DEALLOCATE ALL"
+            yield from self._exec_command(stmt)
             return
 
-        if self._send_close_prepared(name):
-            results = yield from generators.execute(self.pgconn)
-            self._close_prepared_result(results)
-
-    def _deallocate_command(self, name: bytes | None) -> bytes:
-        """Return the SQL statement to deallocate `!name`, or all if `!None`."""
-        return b"DEALLOCATE " + name if name is not None else b"DEALLOCATE ALL"
-
-    def _send_close_prepared(self, name: bytes) -> bool:
-        """
-        Send a protocol-level Close for a prepared statement, for `_deallocate()`.
-
-        Return `!False` if the command was queued in a pipeline.
-        """
         self._check_connection_ok()
 
         if self._pipeline:
             cmd = partial(self.pgconn.send_close_prepared, name)
             self._pipeline.command_queue.append(cmd)
             self._pipeline.result_queue.append(None)
-            return False
+            return
 
         self.pgconn.send_close_prepared(name)
-        return True
 
-    def _close_prepared_result(self, results: list[PGresult]) -> None:
-        """Check the results of a command sent by `_send_close_prepared()`."""
-        if not results:
+        if not (results := (yield from generators.execute(self.pgconn))):
             raise e.InternalError("no result from deallocate command")
 
         result = results[-1]
@@ -595,17 +582,6 @@ class BaseConnection(Generic[Row]):
         self._begin_statement = b" ".join(parts)
         return self._begin_statement
 
-    def _commit_gen(self) -> PQGen[None]:
-        """Generator implementing `Connection.commit()`."""
-        self._check_commit()
-        if self.pgconn.transaction_status == IDLE:
-            return
-
-        yield from self._exec_command(b"COMMIT")
-
-        if self._pipeline:
-            yield from self._pipeline._sync_gen()
-
     def _check_commit(self) -> None:
         """Raise an exception if `Connection.commit()` can't be called now."""
         if self._num_transactions:
@@ -617,6 +593,31 @@ class BaseConnection(Generic[Row]):
         if self._tpc:
             raise e.ProgrammingError(
                 "commit() cannot be used during a two-phase transaction"
+            )
+
+    def _commit_gen(self) -> PQGen[None]:
+        """Generator implementing `Connection.commit()`."""
+        self._check_commit()
+
+        if self.pgconn.transaction_status == IDLE:
+            return
+
+        yield from self._exec_command(b"COMMIT")
+
+        if self._pipeline:
+            yield from self._pipeline._sync_gen()
+
+    def _check_rollback(self) -> None:
+        """Raise an exception if `Connection.rollback()` can't be called now."""
+        if self._num_transactions:
+            raise e.ProgrammingError(
+                "Explicit rollback() forbidden within a Transaction "
+                "context. (Either raise Rollback() or allow "
+                "an exception to propagate out of the context.)"
+            )
+        if self._tpc:
+            raise e.ProgrammingError(
+                "rollback() cannot be used during a two-phase transaction"
             )
 
     def _rollback_gen(self) -> PQGen[None]:
@@ -636,19 +637,6 @@ class BaseConnection(Generic[Row]):
 
         if self._pipeline:
             yield from self._pipeline._sync_gen()
-
-    def _check_rollback(self) -> None:
-        """Raise an exception if `Connection.rollback()` can't be called now."""
-        if self._num_transactions:
-            raise e.ProgrammingError(
-                "Explicit rollback() forbidden within a Transaction "
-                "context. (Either raise Rollback() or allow "
-                "an exception to propagate out of the context.)"
-            )
-        if self._tpc:
-            raise e.ProgrammingError(
-                "rollback() cannot be used during a two-phase transaction"
-            )
 
     def xid(self, format_id: int, gtrid: str, bqual: str) -> Xid:
         """

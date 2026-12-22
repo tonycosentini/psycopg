@@ -67,14 +67,14 @@ async def test_cant_reenter_active(aconn, svcconn):
 @crdb_skip_external_observer
 async def test_interrupted_enter(aconn, svcconn, monkeypatch):
     """If entering is interrupted (e.g. cancelled) the transaction is undone."""
-    wait = aconn.wait
+    run_command = aconn._run_command
 
-    async def wait_interrupted(*args, **kwargs):
+    async def run_interrupted(*args, **kwargs):
         monkeypatch.undo()
-        await wait(*args, **kwargs)
+        await run_command(*args, **kwargs)
         raise ExpectedException("interrupted")
 
-    monkeypatch.setattr(aconn, "wait", wait_interrupted)
+    monkeypatch.setattr(aconn, "_run_command", run_interrupted)
     tx = AsyncTransaction(aconn)
     with pytest.raises(ExpectedException):
         async with tx:
@@ -90,15 +90,15 @@ async def test_interrupted_enter(aconn, svcconn, monkeypatch):
 async def test_interrupted_enter_broken(aconn_cls, dsn, monkeypatch):
     """If entering fails on a broken connection the transaction is failed."""
     aconn = await aconn_cls.connect(dsn)
-    wait = aconn.wait
+    run_command = aconn._run_command
 
-    async def wait_broken(*args, **kwargs):
+    async def run_broken(*args, **kwargs):
         monkeypatch.undo()
-        await wait(*args, **kwargs)
+        await run_command(*args, **kwargs)
         await aconn.close()
         raise ExpectedException("broken")
 
-    monkeypatch.setattr(aconn, "wait", wait_broken)
+    monkeypatch.setattr(aconn, "_run_command", run_broken)
     tx = AsyncTransaction(aconn)
     with pytest.raises(ExpectedException):
         async with tx:

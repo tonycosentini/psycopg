@@ -290,8 +290,7 @@ class BaseCursor(Generic[ConnectionType, Row]):
             if prep is Prepare.SHOULD:
                 self._send_prepare(name, pgq)
                 if not self._conn._pipeline:
-                    results = yield from execute(self._pgconn)
-                    self._check_prepare_results(results)
+                    self._check_prepare_results((yield from execute(self._pgconn)))
             # Then execute it.
             self._send_query_prepared(name, pgq, binary=binary)
 
@@ -320,7 +319,7 @@ class BaseCursor(Generic[ConnectionType, Row]):
     def _set_execute_results(
         self, results: list[PGresult], key: Key | None, prep: Prepare, name: bytes
     ) -> None:
-        """Process the results of a query run by `_maybe_prepare_gen()`."""
+        """Set the results of a query, which might have been prepared."""
         if key is not None:
             self._conn._prepared.validate(key, prep, name, results)
 
@@ -391,7 +390,7 @@ class BaseCursor(Generic[ConnectionType, Row]):
         yield from self._conn._start_query()
 
     def _reset_for_query(self, query: Query | None = None) -> None:
-        """Reset the cursor state to run a new query, for `_start_query()`."""
+        """Reset the state of the cursor to start the processing of a query."""
         if self.closed:
             raise e.InterfaceError("the cursor is closed")
 
